@@ -16,7 +16,7 @@ from fastapi import (
     Query,
 )
 from sqlalchemy.orm import Session
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from database import SessionLocal
 from models import Dataset, Analysis
@@ -43,10 +43,75 @@ class StatisticalAnalysisRequest(BaseModel):
         min_length=1,
         description="Column names to include in statistical analysis",
     )
+# ==========================================
+# DATA CLEANING REQUEST MODEL
+# ==========================================
 
+class DataCleaningRequest(BaseModel):
+    missing_value_strategy: str = Field(
+        default="none",
+        description="Strategy for handling missing values",
+    )
+
+    fill_value: str | None = None
+
+    remove_duplicates: bool = False
+
+    drop_columns: list[str] = Field(
+        default_factory=list,
+        description="Columns to remove from the dataset",
+    )
+
+    replace_values: dict[str, dict[str, str]] = Field(
+        default_factory=dict,
+        description="Column names and values to replace",
+    )
+
+    @field_validator("missing_value_strategy")
+    @classmethod
+    def validate_missing_value_strategy(cls, value):
+        allowed_strategies = {
+            "none",
+            "drop_rows",
+            "fill_value",
+            "fill_mean",
+            "fill_median",
+            "fill_mode",
+        }
+
+        if value not in allowed_strategies:
+            raise ValueError(
+                f"Strategy must be one of: {', '.join(sorted(allowed_strategies))}"
+            )
+
+        return value
+
+    @model_validator(mode="after")
+    def validate_fill_value(self):
+        if (
+            self.missing_value_strategy == "fill_value"
+            and self.fill_value is None
+        ):
+            raise ValueError(
+                "fill_value is required when using fill_value strategy"
+            )
+
+        return self
+
+    @model_validator(mode="after")
+    def validate_column_operations(self):
+        overlapping_columns = (
+            set(self.drop_columns) & set(self.replace_values.keys())
+        )
+
+        if overlapping_columns:
+            raise ValueError(
+                "A column cannot be dropped and replaced at the same time"
+            )
+
+        return self
 UPLOAD_DIR = Path("uploads")
 MAX_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
-
 
 # ==========================================
 # DATABASE DEPENDENCY
@@ -919,4 +984,378 @@ def statistical_analysis(
         raise HTTPException(
             status_code=500,
             detail="Statistical analysis failed",
+        )
+
+        # ==========================================
+# 9. DATA CLEANING
+# POST /datasets/{dataset_id}/clean
+# ==========================================
+
+@router.post("/{dataset_id}/clean")
+def clean_dataset(
+    dataset_id: int,
+    request: DataCleaningRequest,
+    db: Session = Depends(get_db),
+):
+    # 1. Check whether the original dataset exists
+    dataset = (
+        db.query(Dataset)
+        .filter(Dataset.id == dataset_id)
+        .first()
+    )
+
+    if dataset is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Dataset not found",
+        )
+
+    file_path = get_dataset_file_path(dataset)
+
+    missing_markers = {
+        "",
+        "na",
+        "n/a",
+        "null",
+        "none",
+        "nan",
+    }
+
+    cleaned_file_path = None
+
+    try:
+        # 2. Read the original CSV
+        with open(
+            file_path,
+            "r",
+            encoding="utf-8-sig",
+            newline="",
+        ) as csv_file:
+            reader = csv.reader(csv_file)
+            headers = next(reader, None)
+
+            if not headers:
+                raise HTTPException(
+                    status_code=400,
+                    detail="CSV file is empty",
+                )
+
+            if len(headers) != len(set(headers)):
+                raise HTTPException(
+                    status_code=400,
+                    detail="CSV contains duplicate column names",
+                )
+
+            rows = list(reader)
+
+        # 3. Validate CSV rows
+        for row in rows:
+            if len(row) != len(headers):
+                raise HTTPException(
+                    status_code=400,
+                    detail="CSV contains inconsistent column counts",
+                )
+        # Count missing values in the original dataset
+        missing_before = sum(
+            1
+            for row in rows
+            for value in row
+            if value.strip().casefold() in missing_markers
+        )
+
+        original_row_count = len(rows)
+        original_column_count = len(headers)
+
+        # 4. Validate requested columns
+        invalid_drop_columns = [
+            column
+            for column in request.drop_columns
+            if column not in headers
+        ]
+
+        invalid_replace_columns = [
+            column
+            for column in request.replace_values
+            if column not in headers
+        ]
+
+        if invalid_drop_columns or invalid_replace_columns:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "message": "Invalid column names",
+                    "invalid_drop_columns": invalid_drop_columns,
+                    "invalid_replace_columns": invalid_replace_columns,
+                    "available_columns": headers,
+                },
+            )
+
+        # 5. Remove selected columns
+        drop_indices = {
+            headers.index(column)
+            for column in request.drop_columns
+        }
+
+        remaining_headers = [
+            header
+            for index, header in enumerate(headers)
+            if index not in drop_indices
+        ]
+
+        if not remaining_headers:
+            raise HTTPException(
+                status_code=400,
+                detail="At least one column must remain",
+            )
+
+        cleaned_rows = [
+            [
+                value
+                for index, value in enumerate(row)
+                if index not in drop_indices
+            ]
+            for row in rows
+        ]
+
+        # 6. Replace selected values
+        replacement_counts = {}
+
+        for column, replacements in request.replace_values.items():
+            column_index = remaining_headers.index(column)
+            replacement_count = 0
+
+            for row in cleaned_rows:
+                current_value = row[column_index]
+
+                if current_value in replacements:
+                    new_value = replacements[current_value]
+
+                    if new_value != current_value:
+                        row[column_index] = new_value
+                        replacement_count += 1
+
+            replacement_counts[column] = replacement_count
+
+        # 7. Handle missing values
+        missing_strategy = request.missing_value_strategy
+
+        if missing_strategy == "drop_rows":
+            cleaned_rows = [
+                row
+                for row in cleaned_rows
+                if not any(
+                    value.strip().casefold() in missing_markers
+                    for value in row
+                )
+            ]
+
+        elif missing_strategy == "fill_value":
+            for row in cleaned_rows:
+                for index, value in enumerate(row):
+                    if value.strip().casefold() in missing_markers:
+                        row[index] = request.fill_value
+
+        elif missing_strategy in {
+            "fill_mean",
+            "fill_median",
+            "fill_mode",
+        }:
+            for column_index in range(len(remaining_headers)):
+
+                column_values = [
+                    row[column_index]
+                    for row in cleaned_rows
+                    if row[column_index].strip().casefold()
+                    not in missing_markers
+                ]
+
+                if not any(
+                    row[column_index].strip().casefold()
+                    in missing_markers
+                    for row in cleaned_rows
+                ):
+                    continue
+
+                replacement = None
+
+                if missing_strategy in {"fill_mean", "fill_median"}:
+                    try:
+                        numeric_values = [
+                            float(value)
+                            for value in column_values
+                        ]
+
+                        if not numeric_values or not all(
+                            math.isfinite(value)
+                            for value in numeric_values
+                        ):
+                            continue
+
+                        if missing_strategy == "fill_mean":
+                            replacement = str(
+                                statistics.mean(numeric_values)
+                            )
+                        else:
+                            replacement = str(
+                                statistics.median(numeric_values)
+                            )
+
+                    except ValueError:
+                        continue
+
+                elif missing_strategy == "fill_mode":
+                    if column_values:
+                        replacement = Counter(
+                            column_values
+                        ).most_common(1)[0][0]
+
+                if replacement is not None:
+                    for row in cleaned_rows:
+                        if (
+                            row[column_index].strip().casefold()
+                            in missing_markers
+                        ):
+                            row[column_index] = replacement
+
+        missing_after = sum(
+            1
+            for row in cleaned_rows
+            for value in row
+            if value.strip().casefold() in missing_markers
+        )
+
+        # 8. Remove duplicate rows
+        rows_before_deduplication = len(cleaned_rows)
+
+        if request.remove_duplicates:
+            unique_rows = []
+            seen_rows = set()
+
+            for row in cleaned_rows:
+                row_key = tuple(row)
+
+                if row_key not in seen_rows:
+                    seen_rows.add(row_key)
+                    unique_rows.append(row)
+
+            cleaned_rows = unique_rows
+
+        duplicates_removed = (
+            rows_before_deduplication - len(cleaned_rows)
+        )
+
+        # 9. Save the cleaned CSV as a new file
+        UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+        cleaned_filename = f"{uuid.uuid4().hex}.csv"
+        cleaned_file_path = UPLOAD_DIR / cleaned_filename
+
+        with open(
+            cleaned_file_path,
+            "w",
+            encoding="utf-8",
+            newline="",
+        ) as cleaned_file:
+            writer = csv.writer(cleaned_file)
+            writer.writerow(remaining_headers)
+            writer.writerows(cleaned_rows)
+
+        # 10. Create a new dataset record
+        cleaned_dataset = Dataset(
+            name=f"{dataset.name}_cleaned",
+            description=f"Cleaned version of dataset {dataset.id}",
+            file_name=f"{Path(dataset.file_name).stem}_cleaned.csv",
+            file_path=str(cleaned_file_path),
+            file_size=cleaned_file_path.stat().st_size,
+            file_type="csv",
+            row_count=len(cleaned_rows),
+            column_count=len(remaining_headers),
+            status="uploaded",
+        )
+
+        db.add(cleaned_dataset)
+        db.flush()
+
+        # 11. Prepare cleaning history
+        results = {
+            "original_dataset_id": dataset.id,
+            "cleaned_dataset_id": cleaned_dataset.id,
+            "original_rows": original_row_count,
+            "cleaned_rows": len(cleaned_rows),
+            "original_columns": original_column_count,
+            "cleaned_columns": len(remaining_headers),
+            "missing_value_strategy": missing_strategy,
+            "missing_values_before": missing_before,
+            "missing_values_after": missing_after,
+            "removed_duplicates": duplicates_removed,
+            "dropped_columns": request.drop_columns,
+            "replaced_columns": list(request.replace_values.keys()),
+            "replacement_counts": replacement_counts,
+        }
+
+        analysis = Analysis(
+            dataset_id=dataset.id,
+            analysis_type="data_cleaning",
+            results=results,
+            status="completed",
+        )
+
+        db.add(analysis)
+        db.commit()
+        db.refresh(cleaned_dataset)
+        db.refresh(analysis)
+
+        return {
+            "message": "Data cleaning completed successfully",
+            "analysis_id": analysis.id,
+            "cleaned_dataset": {
+                "id": cleaned_dataset.id,
+                "name": cleaned_dataset.name,
+                "file_name": cleaned_dataset.file_name,
+                "row_count": cleaned_dataset.row_count,
+                "column_count": cleaned_dataset.column_count,
+                "file_size": cleaned_dataset.file_size,
+            },
+            "cleaning_results": results,
+        }
+
+    except HTTPException:
+        db.rollback()
+
+        if cleaned_file_path and cleaned_file_path.exists():
+            cleaned_file_path.unlink()
+
+        raise
+
+    except (UnicodeDecodeError, csv.Error) as error:
+        db.rollback()
+
+        if cleaned_file_path and cleaned_file_path.exists():
+            cleaned_file_path.unlink()
+
+        raise HTTPException(
+            status_code=400,
+            detail="Unable to read CSV file. Please check the file encoding and format.",
+        ) from error
+
+    except OSError as error:
+        db.rollback()
+
+        if cleaned_file_path and cleaned_file_path.exists():
+            cleaned_file_path.unlink()
+
+        raise HTTPException(
+            status_code=500,
+            detail="A server error occurred while accessing or saving the CSV file.",
+        ) from error
+
+    except Exception:
+        db.rollback()
+
+        if cleaned_file_path and cleaned_file_path.exists():
+            cleaned_file_path.unlink()
+
+        raise HTTPException(
+            status_code=500,
+            detail="Data cleaning failed",
         )
