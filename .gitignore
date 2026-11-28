@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Virtual environments
+venv/
+.venv/
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# IDE
+.vscode/
+
+# Uploaded datasets
+backend/uploads/*
+!backend/uploads/.gitkeep
+
+# Backup files
+backend/routers/datasets_backup.py
+
+# OS files
+.DS_Store
+Thumbs.db
