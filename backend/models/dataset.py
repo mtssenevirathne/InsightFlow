@@ -1,6 +1,7 @@
 
 from sqlalchemy import Column, Integer, String, DateTime, BigInteger
 from sqlalchemy.sql import func
+from sqlalchemy.orm import relationship
 
 from database import Base
 
@@ -35,4 +36,12 @@ class Dataset(Base):
     created_at = Column(
         DateTime(timezone=True),
         server_default=func.now()
+    )
+
+    # Relationship with Analysis
+    analyses = relationship(
+        "Analysis",
+        back_populates="dataset",
+        cascade="all, delete-orphan",
+        passive_deletes=True
     )

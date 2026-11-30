@@ -1,23 +1,31 @@
 
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI, HTTPException
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
-from database import Base, engine
-from models import Dataset, Analysis
+from database import engine
 from routers.datasets import router as datasets_router
 
 
-# Create database tables
-Base.metadata.create_all(bind=engine)
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Application startup
+    yield
+
+    # Application shutdown
+    engine.dispose()
 
 
 # Initialize FastAPI application
 app = FastAPI(
     title="InsightFlow API",
-    description="AI-powered Data Analytics Platform",
-    version="1.0.0"
+    description="Advanced Data Profiling, Cleaning and Analytics Platform",
+    version="1.1.0",
+    lifespan=lifespan
 )
+
 
 # Register API routers
 app.include_router(datasets_router)
@@ -28,7 +36,9 @@ app.include_router(datasets_router)
 def root():
     return {
         "message": "Welcome to InsightFlow API!",
-        "status": "running"
+        "application": "InsightFlow",
+        "status": "running",
+        "version": "1.1.0"
     }
 
 
@@ -53,9 +63,7 @@ def database_health():
             "database": "insightflow_db"
         }
 
-    except SQLAlchemyError as exc:
-        print("DATABASE ERROR:", repr(exc))
-
+    except SQLAlchemyError:
         raise HTTPException(
             status_code=503,
             detail="Database connection failed"

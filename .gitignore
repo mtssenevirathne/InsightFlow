@@ -15,7 +15,7 @@ venv/
 .vscode/
 
 # Uploaded datasets
-backend/uploads/*
+backend/uploads/
 !backend/uploads/.gitkeep
 
 # Backup files
@@ -24,3 +24,16 @@ backend/routers/datasets_backup.py
 # OS files
 .DS_Store
 Thumbs.db
+
+# Database files
+*.db
+*.sqlite3
+
+# Test cache and coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Temporary files
+*.tmp
+*.bak

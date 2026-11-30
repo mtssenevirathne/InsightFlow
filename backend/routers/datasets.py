@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from database import SessionLocal
 from models import Dataset, Analysis
+from services.profiling_service import generate_profile
 
 
 # ==========================================
@@ -505,160 +506,14 @@ def profile_dataset(
     file_path = get_dataset_file_path(dataset)
 
     try:
-        with open(
-            file_path,
-            "r",
-            encoding="utf-8-sig",
-            newline="",
-        ) as csv_file:
-            reader = csv.reader(csv_file)
-            headers = next(reader, None)
-
-            if not headers:
-                raise HTTPException(
-                    status_code=400,
-                    detail="CSV file is empty",
-                )
-
-            column_count = len(headers)
-            column_values = [[] for _ in headers]
-
-            duplicate_rows = set()
-            duplicate_count = 0
-            total_rows = 0
-
-            for row in reader:
-                if len(row) != column_count:
-                    raise HTTPException(
-                        status_code=400,
-                        detail="CSV contains inconsistent column counts",
-                    )
-
-                total_rows += 1
-                row_key = tuple(row)
-
-                if row_key in duplicate_rows:
-                    duplicate_count += 1
-                else:
-                    duplicate_rows.add(row_key)
-
-                for index, value in enumerate(row):
-                    column_values[index].append(value.strip())
-
-        missing_markers = {
-            "",
-            "na",
-            "n/a",
-            "null",
-            "none",
-            "nan",
-        }
-
-        column_profiles = []
-        total_missing = 0
-
-        for index, column_name in enumerate(headers):
-            values = column_values[index]
-
-            missing_values = [
-                value for value in values
-                if value.casefold() in missing_markers
-            ]
-
-            valid_values = [
-                value for value in values
-                if value.casefold() not in missing_markers
-            ]
-
-            missing_count = len(missing_values)
-            total_missing += missing_count
-
-            numeric_values = []
-            non_numeric_counts = Counter()
-
-            for value in valid_values:
-                try:
-                    number = float(value)
-
-                    if math.isfinite(number):
-                        numeric_values.append(number)
-                    else:
-                        non_numeric_counts[value] += 1
-
-                except ValueError:
-                    non_numeric_counts[value] += 1
-
-            numeric_count = len(numeric_values)
-            non_numeric_count = sum(non_numeric_counts.values())
-
-            if not valid_values:
-                data_type = "unknown"
-
-            elif numeric_count > 0 and non_numeric_count > 0:
-                data_type = "mixed"
-
-            elif numeric_count > 0:
-                if all(number.is_integer() for number in numeric_values):
-                    data_type = "integer"
-                else:
-                    data_type = "float"
-
-            else:
-                data_type = "string"
-
-            numerical_statistics = None
-
-            if numeric_values:
-                numerical_statistics = {
-                    "mean": round(
-                        statistics.mean(numeric_values), 4
-                    ),
-                    "median": round(
-                        statistics.median(numeric_values), 4
-                    ),
-                    "minimum": min(numeric_values),
-                    "maximum": max(numeric_values),
-                }
-
-            column_profile = {
-                "column_name": column_name,
-                "data_type": data_type,
-                "total_values": len(values),
-                "numeric_count": numeric_count,
-                "non_numeric_count": non_numeric_count,
-                "missing_values": missing_count,
-                "missing_percentage": round(
-                    (missing_count / total_rows) * 100, 2
-                ) if total_rows > 0 else 0,
-                "unique_values": len(set(valid_values)),
-                "statistics": numerical_statistics,
-            }
-
-            if non_numeric_counts:
-                column_profile["non_numeric_value_counts"] = dict(
-                    non_numeric_counts.most_common()
-                )
-
-            column_profiles.append(column_profile)
-
-        total_cells = total_rows * column_count
-
-        missing_percentage = (
-            round((total_missing / total_cells) * 100, 2)
-            if total_cells > 0 else 0
+        # Delegate CSV profiling to the profiling service.
+        results = generate_profile(
+            file_path=file_path,
+            dataset_id=dataset.id,
+            dataset_name=dataset.name,
         )
 
-        results = {
-            "dataset_id": dataset.id,
-            "dataset_name": dataset.name,
-            "total_rows": total_rows,
-            "total_columns": column_count,
-            "total_missing_values": total_missing,
-            "missing_percentage": missing_percentage,
-            "duplicate_rows": duplicate_count,
-            "columns": column_profiles,
-        }
-
+        # Save profiling results in the database.
         analysis = Analysis(
             dataset_id=dataset.id,
             analysis_type="data_profile",
@@ -680,12 +535,20 @@ def profile_dataset(
         db.rollback()
         raise
 
-    except (UnicodeDecodeError, csv.Error):
+    
+    except (UnicodeDecodeError, csv.Error) as error:
         db.rollback()
         raise HTTPException(
             status_code=400,
             detail="Unable to read CSV file",
-        )
+        ) from error
+
+    except ValueError as error:
+        db.rollback()
+        raise HTTPException(
+            status_code=400,
+            detail=str(error),
+        ) from error
 
     except Exception:
         db.rollback()
@@ -695,7 +558,6 @@ def profile_dataset(
         )
 
 
-# ==========================================
 # 7. GET DATASET ANALYSIS HISTORY
 # GET /datasets/{dataset_id}/analyses
 # ==========================================
