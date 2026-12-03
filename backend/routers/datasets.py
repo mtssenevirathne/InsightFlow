@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from database import SessionLocal
 from models import Dataset, Analysis
 from services.profiling_service import generate_profile
+from services.data_quality_service import generate_quality_report
 
 
 # ==========================================
@@ -506,14 +507,20 @@ def profile_dataset(
     file_path = get_dataset_file_path(dataset)
 
     try:
-        # Delegate CSV profiling to the profiling service.
+        # Generate dataset profiling results.
         results = generate_profile(
             file_path=file_path,
             dataset_id=dataset.id,
             dataset_name=dataset.name,
         )
 
-        # Save profiling results in the database.
+        # Generate data quality report.
+        quality_report = generate_quality_report(file_path)
+
+        # Add the overall quality score to profile results.
+        results["quality_score"] = quality_report["quality_score"]
+
+        # Save profiling and quality score results.
         analysis = Analysis(
             dataset_id=dataset.id,
             analysis_type="data_profile",
@@ -535,7 +542,6 @@ def profile_dataset(
         db.rollback()
         raise
 
-    
     except (UnicodeDecodeError, csv.Error) as error:
         db.rollback()
         raise HTTPException(
@@ -553,9 +559,9 @@ def profile_dataset(
     except Exception:
         db.rollback()
         raise HTTPException(
-            status_code=500,
-            detail="Dataset profiling failed",
-        )
+        status_code=500,
+        detail="Dataset profiling failed",
+    )
 
 
 # 7. GET DATASET ANALYSIS HISTORY
